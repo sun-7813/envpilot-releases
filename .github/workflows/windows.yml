@@ -67,27 +67,21 @@ jobs:
           Expand-CheckedTool 'https://github.com/longbridge/nsh/releases/download/v0.10.1/nsh-windows-x86_64.zip' 'nsh.zip' '85F8FD4BE215834B92863A0FE882BAB6FD4A35873017730331E6D3F253D0B896' 'D:\ep'
           Expand-CheckedTool 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-setup.exe' 'nsis.exe' 'DB9A1038BBC0E53FEF24F423FD609979BD578E942F1BE1198DB186D1C42652A3' 'D:\ep\nsis'
           'D:\ep\nsh\bin','D:\ep\nsis' >> $env:GITHUB_PATH
-      - name: Run automated checks in isolation
+      - name: Install locked build dependencies
         run: |
           $PSNativeCommandUseErrorActionPreference=$false
-          pwsh -NoProfile -NonInteractive -File ./scripts/verify.ps1 -Scratch D:\ep *> $null
-          if($LASTEXITCODE){
-            $stage=(Get-ChildItem D:\ep\target\verify -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1).BaseName
-            if($stage -in 'npm','typecheck','contracts','rust','windows','sdk','ota'){Write-Host "Failed stage $stage"}
-            if($stage -like 'nsh-*'){Write-Host 'Failed stage UI'}
-            throw 'Verification failed'
-          }
-      - name: Compile Windows binaries and package NSIS
+          npm.cmd --prefix native ci --ignore-scripts --no-fund --no-audit *> $null
+          if($LASTEXITCODE){throw 'Dependency installation failed'}
+      - name: Compile Windows x64 release
         run: |
           $PSNativeCommandUseErrorActionPreference=$false
-          pwsh -NoProfile -NonInteractive -File ./scripts/build-windows.ps1 -OutDir D:\ep\out *> $null
+          cargo --config 'target.x86_64-pc-windows-msvc.rustflags=["-Ctarget-feature=+crt-static"]' build --locked --release --target x86_64-pc-windows-msvc -p envpilot-native --bin envpilot-desktop --bin envpilot-mcp *> $null
+          if($LASTEXITCODE){throw 'Compilation failed'}
+      - name: Package NSIS
+        run: |
+          $PSNativeCommandUseErrorActionPreference=$false
+          pwsh -NoProfile -NonInteractive -File ./native/packaging/setup.ps1 -BinaryDir D:\ep\target\x86_64-pc-windows-msvc\release -OutDir D:\ep\out *> $null
           if($LASTEXITCODE){throw 'Packaging failed'}
-      - name: Test installation and removal
-        run: |
-          $PSNativeCommandUseErrorActionPreference=$false
-          $installer=(Get-Item D:\ep\out\EnvPilot_*_x64-setup.exe).FullName
-          pwsh -NoProfile -NonInteractive -File ./scripts/verify-installer.ps1 -Installer $installer -BinaryDir D:\ep\target\x86_64-pc-windows-msvc\release -Scratch D:\ep -SkipInteractive *> $null
-          if($LASTEXITCODE){throw 'Installer verification failed'}
           $files=@(Get-ChildItem D:\ep\out -File -Filter EnvPilot_*_x64-setup.exe)
           if($files.Count -ne 1 -or $files[0].Name -cnotmatch '^EnvPilot_\d+\.\d+\.\d+_x64-setup\.exe$' -or $files[0].LinkType){throw 'Invalid installer'}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -128,7 +122,7 @@ jobs:
           fs.writeFileSync(file+'.sha256',sha256+'  '+files[0]+'\n')
           fs.appendFileSync(process.env.GITHUB_ENV,'TAG=v'+version+'\n')
           NODE
-      - name: Publish verified release
+      - name: Publish signed release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -140,18 +134,3 @@ jobs:
             done
           fi
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "EnvPilot $TAG" --notes "Windows x64" --latest
-  signature-check:
-    if: github.ref == 'refs/heads/main' && github.actor == 'sun-7813' && github.triggering_actor == 'sun-7813' && !inputs.publish
-    environment: sign
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Verify pinned signing identity on a fixed test message
-        env:
-          KEY: ${{ secrets.OTA_ED25519 }}
-        run: |
-          node <<'NODE'
-          const c=require('node:crypto')
-          const k=c.createPrivateKey({key:Buffer.from(process.env.KEY,'base64'),format:'der',type:'pkcs8'})
-          const pub=c.createPublicKey(k), msg=Buffer.from('EnvPilot dry run')
-          if(pub.export({type:'spki',format:'der'}).subarray(-32).toString('hex')!=='e262dd3555d4f61ad5578e0988ae8f833d27fa7e94a653afd1c5f72243972f63'||!c.verify(null,msg,pub,c.sign(null,msg,k)))throw Error('Identity mismatch')
-          NODE

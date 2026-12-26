@@ -1,0 +1,127 @@
+name: Windows distribution
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed full commit SHA
+        required: true
+      publish:
+        description: Sign and publish installer publicly
+        type: boolean
+        default: false
+permissions: {}
+concurrency: windows-release
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && github.actor == 'sun-7813' && github.triggering_actor == 'sun-7813'
+    runs-on: windows-2025
+    environment: build
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TARGET_DIR: D:\ep\target
+      NSH_HOME: D:\ep\nsh-home
+      CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - name: Fetch reviewed revision
+        env:
+          REV: ${{ inputs.revision }}
+          DEPLOY: ${{ secrets.SOURCE_READ_ONLY }}
+        run: |
+          if($env:REV -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid revision'}
+          $PSNativeCommandUseErrorActionPreference=$true
+          New-Item -ItemType Directory D:\ep\tmp | Out-Null
+          try {
+            $env:DEPLOY.Trim() | Set-Content D:\ep\key -Encoding ascii
+            Remove-Item Env:DEPLOY
+            icacls.exe D:\ep\key /inheritance:r /grant:r "$($env:USERNAME):R" | Out-Null
+            'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' | Set-Content D:\ep\hosts
+            $env:GIT_SSH_COMMAND='ssh -F /dev/null -i D:/ep/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=D:/ep/hosts'
+            git init -q
+            git fetch -q --no-tags --depth=1 git@github.com:sun-7813/mihu_devPilot.git $env:REV *> $null
+            git checkout -q --detach FETCH_HEAD *> $null
+            if((git rev-parse HEAD) -cne $env:REV){throw 'Revision mismatch'}
+          } finally {
+            Remove-Item D:\ep\key -Force -ErrorAction SilentlyContinue
+          }
+          'TEMP=D:\ep\tmp','TMP=D:\ep\tmp','npm_config_cache=D:\ep\npm' >> $env:GITHUB_ENV
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+          token: ''
+      - name: Prepare tools
+        run: |
+          $PSNativeCommandUseErrorActionPreference=$true
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          rustup override set 1.100.1-x86_64-pc-windows-msvc
+          function Expand-CheckedTool([string]$Url,[string]$Name,[string]$Hash,[string]$Out){
+            $file="D:\ep\$Name"
+            curl.exe --fail --silent --show-error --location --retry 3 --output $file $Url
+            if((Get-FileHash -LiteralPath $file).Hash -ne $Hash){throw "Invalid checksum for $Name"}
+            7z.exe x $file "-o$Out" -y | Out-Null
+          }
+          Expand-CheckedTool 'https://github.com/longbridge/nsh/releases/download/v0.10.1/nsh-windows-x86_64.zip' 'nsh.zip' '85F8FD4BE215834B92863A0FE882BAB6FD4A35873017730331E6D3F253D0B896' 'D:\ep'
+          Expand-CheckedTool 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-setup.exe' 'nsis.exe' 'DB9A1038BBC0E53FEF24F423FD609979BD578E942F1BE1198DB186D1C42652A3' 'D:\ep\nsis'
+          'D:\ep\nsh\bin','D:\ep\nsis' >> $env:GITHUB_PATH
+      - name: Build and verify privately
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $commands=@(
+            './scripts/verify.ps1 -Scratch D:\ep',
+            './scripts/build-windows.ps1 -OutDir D:\ep\out',
+            './scripts/verify-installer.ps1 -Installer (Get-Item D:\ep\out\EnvPilot_*_x64-setup.exe).FullName -BinaryDir D:\ep\target\x86_64-pc-windows-msvc\release -Scratch D:\ep -SkipInteractive'
+          )
+          foreach($command in $commands){
+            pwsh -NoProfile -NonInteractive -Command $command *> $null
+            if($LASTEXITCODE){throw 'Private verification or build failed'}
+          }
+          $files=@(Get-ChildItem D:\ep\out -File -Filter EnvPilot_*_x64-setup.exe)
+          if($files.Count -ne 1 -or $files[0].Name -cnotmatch '^EnvPilot_\d+\.\d+\.\d+_x64-setup\.exe$' -or $files[0].LinkType){throw 'Invalid installer'}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.publish
+        with:
+          name: installer
+          path: D:\ep\out\EnvPilot_*_x64-setup.exe
+          retention-days: 1
+          if-no-files-found: error
+  release:
+    needs: build
+    if: inputs.publish && github.triggering_actor == 'sun-7813'
+    permissions:
+      contents: write
+    environment: sign
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: installer
+          path: dist
+      - name: Sign manifest without executing build output
+        env:
+          KEY: ${{ secrets.OTA_ED25519 }}
+        run: |
+          node <<'NODE'
+          const fs=require('node:fs'), crypto=require('node:crypto')
+          const files=fs.readdirSync('dist')
+          const match=/^EnvPilot_(\d+\.\d+\.\d+)_x64-setup\.exe$/.exec(files[0])
+          if(files.length!==1||!match)throw Error('Invalid package')
+          const version=match[1], file='dist/'+files[0]
+          if(!fs.lstatSync(file).isFile()||fs.statSync(file).size>512*1024*1024)throw Error('Invalid size')
+          const sha256=crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+          const key=crypto.createPrivateKey({key:Buffer.from(process.env.KEY,'base64'),format:'der',type:'pkcs8'})
+          if(crypto.createPublicKey(key).export({format:'der',type:'spki'}).subarray(-32).toString('hex')!=='e262dd3555d4f61ad5578e0988ae8f833d27fa7e94a653afd1c5f72243972f63')throw Error('Wrong signing key')
+          const signature=crypto.sign(null,Buffer.from('EnvPilot/windows-x64/'+version+'/'+sha256),key).toString('hex')
+          fs.writeFileSync('dist/latest.json',JSON.stringify({version,sha256,signature}))
+          fs.writeFileSync(file+'.sha256',sha256+'  '+files[0]+'\n')
+          fs.appendFileSync(process.env.GITHUB_ENV,'TAG=v'+version+'\n')
+          NODE
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "EnvPilot $TAG" --notes "Windows x64" --latest

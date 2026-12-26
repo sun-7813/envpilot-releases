@@ -32,16 +32,16 @@ jobs:
           REV: ${{ inputs.revision }}
           DEPLOY: ${{ secrets.SOURCE_READ_ONLY }}
         run: |
-          if($env:REV -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid revision'}
+          if($env:REV -cnotmatch '^[0-9a-f]{64}$'){throw 'Invalid revision'}
           $PSNativeCommandUseErrorActionPreference=$true
           New-Item -ItemType Directory D:\ep\tmp | Out-Null
           try {
-            $env:DEPLOY.Trim() | Set-Content D:\ep\key -Encoding ascii
+            [IO.File]::WriteAllText("D:\ep\key",($env:DEPLOY.Trim().Replace("`r","")+"`n"))
             Remove-Item Env:DEPLOY
             icacls.exe D:\ep\key /inheritance:r /grant:r "$($env:USERNAME):R" | Out-Null
             'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' | Set-Content D:\ep\hosts
             $env:GIT_SSH_COMMAND='ssh -F /dev/null -i D:/ep/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=D:/ep/hosts'
-            git init -q
+            git init -q --object-format=sha256
             git fetch -q --no-tags --depth=1 git@github.com:sun-7813/mihu_devPilot.git $env:REV *> $null
             git checkout -q --detach FETCH_HEAD *> $null
             if((git rev-parse HEAD) -cne $env:REV){throw 'Revision mismatch'}
@@ -77,6 +77,7 @@ jobs:
             './scripts/verify-installer.ps1 -Installer (Get-Item D:\ep\out\EnvPilot_*_x64-setup.exe).FullName -BinaryDir D:\ep\target\x86_64-pc-windows-msvc\release -Scratch D:\ep -SkipInteractive'
           )
           foreach($command in $commands){
+            Write-Host ("Verification stage " + [array]::IndexOf($commands,$command))
             pwsh -NoProfile -NonInteractive -Command $command *> $null
             if($LASTEXITCODE){throw 'Private verification or build failed'}
           }
@@ -125,3 +126,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "EnvPilot $TAG" --notes "Windows x64" --latest
+  signature-check:
+    if: github.ref == 'refs/heads/main' && github.actor == 'sun-7813' && github.triggering_actor == 'sun-7813' && !inputs.publish
+    environment: sign
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify pinned signing identity on a fixed test message
+        env:
+          KEY: ${{ secrets.OTA_ED25519 }}
+        run: |
+          node <<'NODE'
+          const c=require('node:crypto')
+          const k=c.createPrivateKey({key:Buffer.from(process.env.KEY,'base64'),format:'der',type:'pkcs8'})
+          const pub=c.createPublicKey(k), msg=Buffer.from('EnvPilot dry run')
+          if(pub.export({type:'spki',format:'der'}).subarray(-32).toString('hex')!=='e262dd3555d4f61ad5578e0988ae8f833d27fa7e94a653afd1c5f72243972f63'||!c.verify(null,msg,pub,c.sign(null,msg,k)))throw Error('Identity mismatch')
+          NODE
